@@ -377,7 +377,7 @@ pub async fn warm_navigation_runtime(cfg: &AppConfig) -> Result<()> {
         warn!("navigation warmup: claude prewarm failed: {err:#}");
     }
 
-    stop_chrome(&mut chrome).await;
+    stop_chrome(&mut chrome, cfg.chrome_debug_port).await;
     Ok(())
 }
 
@@ -593,13 +593,13 @@ async fn run_navigation_with_backend(
         Ok(output) => output,
         Err(err) => {
             if let Some(child) = chrome_child.as_mut() {
-                stop_chrome(child).await;
+                stop_chrome(child, cfg.chrome_debug_port).await;
             }
             return Err(err);
         }
     };
     if let Some(child) = chrome_child.as_mut() {
-        stop_chrome(child).await;
+        stop_chrome(child, cfg.chrome_debug_port).await;
     }
 
     let files_after = list_files(&download_dir);
@@ -2094,12 +2094,16 @@ fn normalize_allowlist_paths(values: &[String]) -> Vec<String> {
 }
 
 async fn start_chrome(job_id: &str, cfg: &AppConfig, download_dir: &Path) -> Result<Child> {
+    // Clean up any stale managed chrome process that might still own the debug port.
+    cleanup_stale_managed_chrome_processes(cfg.chrome_debug_port).await;
+
     let chrome_path = find_chrome_binary().context("chrome/chromium not found in PATH")?;
 
     let profile_dir = download_dir.join(format!(".chrome-profile-{job_id}"));
     tokio::fs::create_dir_all(&profile_dir)
         .await
         .with_context(|| format!("failed to create chrome profile {profile_dir:?}"))?;
+    let chrome_log_path = profile_dir.join("chrome.log");
 
     let mut cmd = Command::new(chrome_path);
     cmd.arg(format!("--remote-debugging-port={}", cfg.chrome_debug_port))
@@ -2110,6 +2114,12 @@ async fn start_chrome(job_id: &str, cfg: &AppConfig, download_dir: &Path) -> Res
         ))
         // Keep source snapshots readable without excessive memory cost.
         .arg("--window-size=1280,1024")
+        .arg("--disable-dev-shm-usage")
+        // Wayland+Vulkan has been unstable in this environment; prefer a stable software path.
+        .arg("--disable-gpu")
+        .arg("--disable-features=UseOzonePlatform,Vulkan")
+        .arg(format!("--log-file={}", chrome_log_path.display()))
+        .arg("--enable-logging=stderr")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-extensions")
@@ -2129,14 +2139,22 @@ async fn start_chrome(job_id: &str, cfg: &AppConfig, download_dir: &Path) -> Res
     let mut child = cmd.spawn().context("failed spawning chrome")?;
 
     if let Some(status) = child.try_wait().context("failed checking chrome startup")? {
-        return Err(anyhow!("chrome exited immediately with status {status}"));
+        let tail = read_chrome_log_tail(&chrome_log_path).await;
+        let details = tail.unwrap_or_else(|| "no chrome log output".to_string());
+        return Err(anyhow!(
+            "chrome exited immediately with status {status}. chrome log: {details}"
+        ));
     }
 
     if let Err(err) =
         wait_for_chrome_debug_endpoint(cfg.chrome_debug_port, CHROME_STARTUP_TIMEOUT).await
     {
-        stop_chrome(&mut child).await;
-        return Err(err);
+        stop_chrome(&mut child, cfg.chrome_debug_port).await;
+        let tail = read_chrome_log_tail(&chrome_log_path).await;
+        let details = tail.unwrap_or_else(|| "no chrome log output".to_string());
+        return Err(anyhow!(
+            "{err}. chrome log tail: {details}"
+        ));
     }
 
     info!(
@@ -2146,11 +2164,33 @@ async fn start_chrome(job_id: &str, cfg: &AppConfig, download_dir: &Path) -> Res
     Ok(child)
 }
 
-async fn stop_chrome(child: &mut Child) {
+async fn stop_chrome(child: &mut Child, debug_port: u16) {
     if let Err(err) = child.kill().await {
         debug!("failed to kill chrome process: {err}");
     }
     let _ = child.wait().await;
+    cleanup_stale_managed_chrome_processes(debug_port).await;
+}
+
+async fn cleanup_stale_managed_chrome_processes(debug_port: u16) {
+    let pattern = format!("--remote-debugging-port={debug_port}.*\\.chrome-profile-");
+    let _ = Command::new("pkill")
+        .arg("-f")
+        .arg(pattern)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+async fn read_chrome_log_tail(log_path: &Path) -> Option<String> {
+    let content = tokio::fs::read_to_string(log_path).await.ok()?;
+    let lines: Vec<&str> = content.lines().rev().take(25).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let tail = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
+    Some(tail)
 }
 
 fn find_chrome_binary() -> Option<PathBuf> {
